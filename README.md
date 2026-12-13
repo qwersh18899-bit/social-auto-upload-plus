@@ -1,65 +1,68 @@
-# social-auto-upload
+# social-auto-upload-plus
 
-![Python](https://img.shields.io/badge/Python-3.10--3.12-3776AB?logo=python&logoColor=white)
-![License](https://img.shields.io/github/license/dreammis/social-auto-upload)
-![Release](https://img.shields.io/github/v/release/dreammis/social-auto-upload?display_name=tag)
-[![Agent Skills](https://img.shields.io/badge/Agent%20Skills-19-0D9488?logo=github)](./docs/skill-distribution.md)
-[![skills.sh](https://img.shields.io/badge/skills.sh-Agent%20Skills-4B32C3?logo=github)](https://www.skills.sh/dreammis/social-auto-upload/douyin-upload)
+`social-auto-upload` 的维护增强版：**发布完整性硬门——宁可失败，也不发错。**
 
-`social-auto-upload` 是一个面向内容创作者和运营者的多平台发布工具，提供统一 CLI 和供 Codex、OpenClaw、Claude Code 等 Agent 使用的 Skill。
+本仓库 fork 自 [dreammis/social-auto-upload](https://github.com/dreammis/social-auto-upload)（MIT 许可证，Copyright (c) 2023 dreammis），保留上游全部平台与 CLI，在此基础上加入一组在真实多账号日常发布生产中验证过的增强与修复。通用修复会陆续以 PR 形式回馈上游；本仓库的增强部分同样以 MIT 发布。
 
-支持的视频、文章、图文发布平台及对应入口见下表。
+## Plus 增强功能
 
-CLI 命令按平台维护在 `sau_commands/`，发布流程位于 `uploader/`。日常变更记录见 [CHANGELOG.md](./CHANGELOG.md)，稳定版本通过 GitHub Release 发布。
+| 功能 | 解决的真实问题 |
+|---|---|
+| 快手发布挂购物车 `--product` | 发布时直接关联商品：按准确商品名搜索、只点 label 逐字相等的可见选项、提交前断言已选项逐字一致；找不到或不一致抛错中止，绝不无车发布 |
+| 快手定时防漂移 | 定时输入框是 React 受控组件，原生 setter 设值会被回滚，出现「日志说设好了、后台是另一个时间」的静默提前播出。改为键盘事件输入 + 关闭面板后读回核对 + 定时选项仍选中校验，不符重试一次、再不符中止发布 |
+| 快手图文配乐 `--bgm` | 图文发布自动选配乐并校验曲名上表单，选不上中止、绝不无配乐发。`--bgm` 可重复传候选（`搜索词` 或 `搜索词|完整曲名|歌手`，按顺序试），`--bgm none` 跳过；不传时用内置默认候选 |
+| 视频号图文发布 `sau tencent upload-note` | 上游只有骨架，本仓库补全：CLI 子命令、标题长度前置校验、站内导航、图片上传完成判定、发表后离开创建页才算成功 |
+| 视频号声明原创完整弹窗流程 | 只勾外层框不落盘（`isDeclared=0`）；走完权益弹窗→同意→确认，并断言弹窗消失且仍勾选 |
+| 抖音图文新版发布页适配 | 接受新版 `publish-media/image-text` 页面、标题字数上限自动区分、BGM 搜空自动重试、图文自主声明（默认「内容由AI生成」，可覆盖） |
+| 扫码登录与 cookie 校验防误判 | 快手先点扫码页签并截 QR 容器图；视频号在 `qrconnect` iframe 内检测扫码/过期；cookie 校验正向证明优先，慢加载不再把活会话判死 |
+| 显式代理与应急开关 | `SAU_LOGIN_PROXY` / `SAU_NOTE_PROXY` 显式给浏览器传代理（Playwright 不可靠读取环境代理）；`DY_NO_STEALTH=1` 关闭会破坏抖音上传的 stealth 注入；`KS_SKIP_PRECHECK=1` 校验页不稳定时跳过预校验（默认关） |
 
-<img src="media/show/tkupload.gif" alt="tiktok show" width="800"/>
+共同原则：**不静默降级**。声明没落盘、定时读回不符、挂车不匹配、配乐选不上——一律抛错中止并说明原因，而不是带着错误发出去。
 
-## 💎 赞助商
+## 快速开始
 
-<table width="100%">
-  <tr>
-    <td width="25%" align="center" valign="middle">
-      <a href="https://sublyx.org/" target="_blank">
-        <img src="static/sublyx.jpg" alt="Sublyx Sponsor" width="180">
-      </a>
-    </td>
-    <td width="75%" align="left" valign="middle">
-      <a href="https://sublyx.org/" target="_blank">Sublyx</a> 是一家稳定高效的 AI API 聚合网关，支持 OpenAI、Claude、Gemini、Grok、gpt-image-2-2.6 等主流模型，一个 API Key 即可统一接入多模型服务，兼容 Claude Code、Codex、Dsh、Workbuddy、Trae 等常用工具，适合内容创作者、开发者、团队和 Agent 工作流使用。通过 <a href="https://api.sublyx.org/register?aff=TPPJ3ZSGGXSP" target="_blank">链接注册</a>并使用优惠码 <code>SAU</code>，可额外领取 10 刀额度。
-    </td>
-  </tr>
- <tr>
-    <td width="25%" align="center" valign="middle">
-      <a href="https://doloffer.com/">
-        <img src="static/DolOffer.png" alt="DolOffer Sponsor" width="180">
-      </a>
-    </td>
-    <td width="75%" align="left" valign="middle">
-      感谢 <a href="https://doloffer.com/" target="_blank">DolOffer</a> 对本项目的支持！对于做内容矩阵、多平台分发和 AI 自动化运营的创作者来说，ChatGPT、Claude、YouTube Premium、Spotify、Apple Music、Notion、Office 等数字工具往往是长期成本。DolOffer 提供 AI、视频、音乐和效率工具相关的订阅与充值服务，帮助用户更低成本地配置常用数字产品。更多说明可查看 <a href="https://github.com/Doloffer-g/guide" target="_blank">DolOffer Guide</a>。使用优惠码 <code>AI8888</code> 可额外享受 9 折优惠，具体价格和服务规则以官网为准。  
-    </td>
-  </tr>
-  <tr>
-    <td width="25%" align="center" valign="middle">
-      <a href="https://chilltion.com/?ref=1y5k5k">
-        <img src="static/chilltion.png" alt="chilltion Sponsor" width="180">
-      </a>
-    </td>
-    <td width="75%" align="left" valign="middle">
-      轻现AI：一句话生产MG动画，适合知识，科普，讲解，教程，介绍等类型视频的低成本制作，视频矩阵，养号等，成本只有seedance等1%。现在<a href="https://chilltion.com/?ref=1y5k5k">注册</a>送1500积分
-    </td>
-  </tr>
-  <tr>
-    <td width="25%" align="center" valign="middle">
-      <img src="static/wechat.png" alt="Sponsor Contact" width="150">
-    </td>
-    <td width="75%" align="left" valign="middle">
-      <strong>成为赞助商</strong><br>
-      如果您有意赞助本项目，请扫描左侧微信二维码（添加时请注明来意：<strong>赞助</strong>）。
-    </td>
-  </tr>
-</table>
+安装与基础用法与上游一致，见下方上游文档（安装指南、快速开始、详细文档）。Plus 功能示例：
+
+```bash
+# 快手图文：挂购物车 + 指定配乐候选（按顺序试）
+sau kuaishou upload-note --account <账号> --images a.jpg b.jpg \
+  --title "标题" --note "正文" --tags 标签1,标签2 \
+  --product "与小店 listing 逐字一致的商品名" \
+  --bgm "搜索词|完整曲名|歌手" --bgm "备选曲名"
+
+# 快手视频：挂购物车
+sau kuaishou upload-video --account <账号> --file video.mp4 \
+  --title "标题" --product "准确商品名"
+
+# 视频号图文
+sau tencent upload-note --account <账号> --images a.jpg --title "标题"
+```
+
+## 与上游的差异
+
+见 [CHANGELOG.md](./CHANGELOG.md) 的 plus 版本记录；首个版本基线为上游 `ea11309`。
+
+## 已知限制（如实说明）
+
+- 平台前端改版会打破选择器：抖音/快手/视频号页面结构变化时，相关流程可能失效，需要跟进适配；遇到请提「平台改版报告」issue。
+- 快手每日挂车配额在网页端数不出来：批量挂车前请先在 App/创作者后台确认当天已挂数量；已发布作品在网页端没有补挂入口，只能在 App 内改。
+- 快手图文默认配乐候选是内置的两首已实测曲目，不合口味请用 `--bgm` 覆盖或 `--bgm none` 跳过。
+- 慢网络下部分等待超时较长（面向跨境/慢链路调校），快网络下无感但失败时等待更久。
+- 本工具通过浏览器自动化操作创作者后台，请遵守各平台规则与账号安全要求；cookie 文件等同登录凭据，不要提交到任何仓库。
+
+## 贡献与反馈
+
+- Bug / 功能建议 / 平台改版：用仓库的 issue 模板，日志请先脱敏（账号名、作品标题、商品名、cookie）。
+- PR：请说明改动平台、验证方式；通用修复欢迎同时向上游提 PR。
+- 致谢：上游 [dreammis/social-auto-upload](https://github.com/dreammis/social-auto-upload) 及全部贡献者。
+
+## 许可证
+
+MIT。原项目 Copyright (c) 2023 dreammis，见 [LICENSE](./LICENSE)；本仓库增强部分同为 MIT。
 
 ---
 
+以下为上游项目文档（功能特性、安装、快速开始等），与 plus 版共用；其中赞助商与社区信息为上游内容。
 
 ## 目录
 

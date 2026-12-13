@@ -195,3 +195,11 @@ videoFile
 
 # 本地个人使用的浏览器自动化开发 Skill，不随开源仓库发布
 /skills/browser-automation-dev/
+
+# local artifacts: never publish credentials, sessions or debug dumps
+*.bak*
+debug_*.png
+ks_debug/
+cookies/
+conf.py
+*_qrcode*.png
