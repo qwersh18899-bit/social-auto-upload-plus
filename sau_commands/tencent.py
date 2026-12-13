@@ -1,11 +1,13 @@
 """tencent 的命令参数与执行逻辑。"""
 from __future__ import annotations
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from uploader.tencent_uploader.main import (
     TENCENT_PUBLISH_STRATEGY_IMMEDIATE,
     TENCENT_PUBLISH_STRATEGY_SCHEDULED,
+    TencentNote,
     TencentVideo,
     cookie_auth as tencent_cookie_auth,
     tencent_setup,
@@ -14,6 +16,7 @@ from sau_commands.arguments import (
     SCHEDULE_FORMAT,
     add_runtime_flags,
     existing_file_path,
+    parse_image_files,
     parse_tags,
     resolve_account_file,
     schedule_value,
@@ -48,6 +51,17 @@ def register(platform_parsers):
     tencent_upload_video_parser.add_argument("--collection", default=None, help="Optional collection name to add the work into (must already exist)")
     add_runtime_flags(tencent_upload_video_parser)
 
+    tencent_upload_note_parser = tencent_actions.add_parser("upload-note", help="Upload one note to WeChat Channels")
+    tencent_upload_note_parser.add_argument("--account", required=True, help="Tencent user-defined account_name")
+    tencent_upload_note_parser.add_argument("--images", required=True, nargs="+", type=existing_file_path, help="Image file paths")
+    tencent_upload_note_parser.add_argument("--title", required=True, help="Note title")
+    tencent_upload_note_parser.add_argument("--note", default="", help="Optional note content")
+    tencent_upload_note_parser.add_argument("--notef", default="", help="Read note content from file (txt/md)")
+    tencent_upload_note_parser.add_argument("--tags", default="", help="Comma-separated tags, such as tag1,tag2")
+    tencent_upload_note_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
+    tencent_upload_note_parser.add_argument("--collection", default=None, help="Optional collection name to add the work into (must already exist)")
+    add_runtime_flags(tencent_upload_note_parser)
+
 
 @dataclass(slots=True)
 class TencentVideoUploadRequest:
@@ -63,6 +77,20 @@ class TencentVideoUploadRequest:
     short_title: str | None = None
     category: str | None = None
     is_draft: bool = False
+    publish_strategy: str = TENCENT_PUBLISH_STRATEGY_IMMEDIATE
+    debug: bool = True
+    headless: bool = True
+    collection_name: str | None = None
+
+
+@dataclass(slots=True)
+class TencentNoteUploadRequest:
+    account_name: str
+    image_files: list[Path]
+    title: str
+    note: str
+    tags: list[str]
+    publish_date: datetime | int
     publish_strategy: str = TENCENT_PUBLISH_STRATEGY_IMMEDIATE
     debug: bool = True
     headless: bool = True
@@ -116,6 +144,31 @@ async def upload_tencent_video(request: TencentVideoUploadRequest) -> Path:
     return account_file
 
 
+async def upload_tencent_note(request: TencentNoteUploadRequest) -> Path:
+    account_file = resolve_account_file("tencent", request.account_name)
+    is_ready = await tencent_setup(str(account_file), handle=False)
+    if not is_ready:
+        raise RuntimeError(
+            f"Tencent/WeChat Channels cookie is missing or expired: {account_file}. "
+            f"Run `sau tencent login --account {request.account_name}` first."
+        )
+
+    app = TencentNote(
+        image_paths=[str(p) for p in request.image_files],
+        note=request.note,
+        tags=request.tags,
+        publish_date=request.publish_date,
+        account_file=str(account_file),
+        title=request.title,
+        publish_strategy=request.publish_strategy,
+        debug=request.debug,
+        headless=request.headless,
+        collection_name=request.collection_name,
+    )
+    await app.tencent_upload_note()
+    return account_file
+
+
 async def run(args):
     """执行本平台命令；发布结果由平台实现核验。"""
     if args.action == "login":
@@ -153,6 +206,32 @@ async def run(args):
         )
         await upload_tencent_video(request)
         print(f"Tencent/WeChat Channels video upload submitted: {request.video_file}")
+        return 0
+
+    if args.action == "upload-note":
+        # 如果指定了 --notef，读取文件内容作为 note
+        note_content = args.note
+        if args.notef:
+            note_file = Path(args.notef)
+            if not note_file.exists():
+                print(f"错误：文件不存在: {note_file}", file=sys.stderr)
+                return 1
+            note_content = note_file.read_text(encoding="utf-8")
+
+        request = TencentNoteUploadRequest(
+            account_name=args.account,
+            image_files=parse_image_files(args.images),
+            title=args.title,
+            note=note_content,
+            tags=parse_tags(args.tags),
+            publish_date=args.schedule or 0,
+            publish_strategy=publish_strategy,
+            debug=args.debug,
+            headless=args.headless,
+            collection_name=args.collection,
+        )
+        await upload_tencent_note(request)
+        print(f"Tencent/WeChat Channels note upload submitted: {len(request.image_files)} images")
         return 0
 
     raise RuntimeError(f"Unsupported Tencent/WeChat Channels action: {args.action}")

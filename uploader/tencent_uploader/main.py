@@ -4,11 +4,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import json
 import os
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from patchright.async_api import Page
 from patchright.async_api import Playwright
@@ -23,8 +24,14 @@ TENCENT_LOGIN_URL = "https://channels.weixin.qq.com"
 TENCENT_HOME_URL = "https://channels.weixin.qq.com/platform"
 TENCENT_UPLOAD_URL = "https://channels.weixin.qq.com/platform/post/create"
 TENCENT_MANAGE_URL = "https://channels.weixin.qq.com/platform/post/list"
+# 图文：列表页与发表页（2026-12-07 实测探路）。发表页表单在主 frame，标题独立
+# 输入框（22 字内）、描述共用 div.input-editor、图片 input accept="image/*"。
+TENCENT_NOTE_LIST_URL = "https://channels.weixin.qq.com/platform/post/finderNewLifePostList"
+TENCENT_NOTE_CREATE_URL = "https://channels.weixin.qq.com/platform/post/finderNewLifeCreate"
 TENCENT_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 TENCENT_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
+
+
 
 
 def _msg(emoji: str, text: str) -> str:
@@ -69,12 +76,19 @@ def _build_login_result(
     }
 
 
-def _build_launch_kwargs(headless: bool) -> dict:
+def _build_launch_kwargs(headless: bool, proxy: dict | None = None, extra_args: list | None = None) -> dict:
     launch_kwargs = {"headless": headless}
     if LOCAL_CHROME_PATH:
         launch_kwargs["executable_path"] = LOCAL_CHROME_PATH
     else:
         launch_kwargs["channel"] = "chrome"
+    # Local patch 2026-11-08 (Check 1): explicit proxy injection. Env vars
+    # alone are not proof the proxy is applied; passing proxy= here makes it
+    # a launch fact. Only call sites that pass proxy get it (login only).
+    if proxy is not None:
+        launch_kwargs["proxy"] = proxy
+    if extra_args:
+        launch_kwargs["args"] = extra_args
     return launch_kwargs
 
 
@@ -114,7 +128,12 @@ def format_str_for_short_title(origin_title: str) -> str:
 async def cookie_auth(account_file):
     account_file = _resolve_account_file(account_file)
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=True))
+        # Optional explicit proxy via SAU_LOGIN_PROXY (Playwright does not
+        # reliably pick up http_proxy/https_proxy env vars).
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(
+            headless=True,
+            proxy=({"server": os.environ["SAU_LOGIN_PROXY"], "bypass": "localhost.weixin.qq.com"} if os.environ.get("SAU_LOGIN_PROXY") else None),
+        ))
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
@@ -163,7 +182,7 @@ async def _extract_tencent_qrcode_src(page: Page) -> str:
         if "open.weixin.qq.com/connect/qrconnect" not in frame.url:
             continue
         try:
-            qr_img = frame.locator("img.qrcode").first
+            qr_img = frame.locator("img.web_qrcode_img, img.js_qrcode_img, img.qrcode").first
             await qr_img.wait_for(state="attached", timeout=15000)
             src = None
             for _ in range(20):
@@ -176,11 +195,27 @@ async def _extract_tencent_qrcode_src(page: Page) -> str:
             if src.startswith("data:image/"):
                 return src
             abs_url = urljoin(frame.url, src)
-            resp = await page.context.request.get(abs_url)
-            if resp.ok:
-                body = await resp.body()
-                content_type = resp.headers.get("content-type", "image/png").split(";")[0]
-                return f"data:{content_type};base64,{base64.b64encode(body).decode()}"
+            # Local patch 2026-11-07: page.context.request.get does NOT go
+            # through the proxy correctly here (EPROTO) and the QR image
+            # takes ~20s to fetch; download it with curl via the relay
+            # (env proxy) instead, with a 60s timeout.
+            import asyncio as _asyncio, subprocess as _subprocess, tempfile as _tempfile, os as _os
+            with _tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as _tf:
+                _tmp = _tf.name
+            try:
+                _proc = await _asyncio.create_subprocess_exec(
+                    "curl", "-s", "-m", "60", "-o", _tmp, abs_url,
+                    stdout=_asyncio.subprocess.PIPE, stderr=_asyncio.subprocess.PIPE,
+                )
+                _out, _err = await _proc.communicate()
+                if _proc.returncode == 0 and _os.path.getsize(_tmp) > 1000:
+                    body = open(_tmp, "rb").read()
+                    return f"data:image/jpeg;base64,{base64.b64encode(body).decode()}"
+            finally:
+                try:
+                    _os.unlink(_tmp)
+                except Exception:
+                    pass
         except Exception:
             continue
 
@@ -188,6 +223,9 @@ async def _extract_tencent_qrcode_src(page: Page) -> str:
         "div.login-qrcode-wrap img.qrcode",
         "div.qrcode-wrap img.qrcode",
         "img.qrcode",
+        "img.web_qrcode_img",
+        "img.js_qrcode_img",
+        'img[src*="/connect/qrcode/"]',
         'img[src^="data:image/"]',
     ]
     for selector in selector_candidates:
@@ -217,6 +255,14 @@ async def _save_tencent_qrcode(page: Page, account_file: str, previous_qrcode_pa
 
     tencent_logger.info(_msg("🖼️", f"二维码已经准备好啦，已保存到: {qrcode_path}"))
     qrcode_content = qrcode_utils["decode_qrcode_from_path"](qrcode_path)
+    # Local patch 2026-11-08 (Check 4): log the live session's QR payload and
+    # the qrconnect frame URL so the code sent to the user can be matched to
+    # this exact session (stale/cached codes never register).
+    try:
+        _live_frame = next((f.url for f in page.frames if "open.weixin.qq.com/connect/qrconnect" in f.url), "")
+        tencent_logger.info(_msg("🔑", f"二维码内容: {qrcode_content} | 当前会话 iframe: {_live_frame[:200]}"))
+    except Exception:
+        pass
     if qrcode_content:
         qrcode_utils["print_terminal_qrcode"](qrcode_content, qrcode_path, "微信")
     else:
@@ -248,7 +294,11 @@ async def _is_tencent_login_completed(page: Page) -> bool:
         except Exception:
             continue
 
-    if not (page.url.startswith(TENCENT_UPLOAD_URL) or page.url.startswith(TENCENT_MANAGE_URL)):
+    # Local patch 2026-11-07: after scan+account-select the landing page
+    # is often /platform (home), not /platform/post/create or /list.
+    # The old check returned False for /platform, so a successful scan
+    # waited out the whole 300s. Accept /platform as logged-in too.
+    if not (page.url.startswith(TENCENT_UPLOAD_URL) or page.url.startswith(TENCENT_MANAGE_URL) or page.url.startswith(TENCENT_HOME_URL)):
         return False
 
     login_markers = [
@@ -268,6 +318,18 @@ async def _is_tencent_login_completed(page: Page) -> bool:
 
 
 async def _is_tencent_qrcode_expired(page: Page) -> bool:
+    # Local patch 2026-11-07: the expired tip lives in the qrconnect iframe,
+    # not on the main page. Check the iframe first.
+    for frame in page.frames:
+        if "open.weixin.qq.com/connect/qrconnect" not in frame.url:
+            continue
+        try:
+            if await frame.locator("a.js_web_qrcode_reload").count() and await frame.locator("a.js_web_qrcode_reload").is_visible():
+                return True
+            if await frame.locator('div:has-text("二维码已过期")').count():
+                return True
+        except Exception:
+            continue
     tip_selectors = [
         'div.mask.show p.refresh-tip:has-text("二维码已过期，点击刷新")',
         'div.mask.show p.refresh-tip:has-text("网络不可用，点击刷新")',
@@ -285,6 +347,19 @@ async def _is_tencent_qrcode_expired(page: Page) -> bool:
 
 
 async def _is_tencent_qrcode_scanned(page: Page) -> bool:
+    # Local patch 2026-11-07: the scanned tip lives in the qrconnect iframe
+    # (class js_wx_after_scan / status_succ, text "扫描成功，在微信中轻触允许即可登录").
+    # The old code only looked on the main page for div.qr-tip "已扫码",
+    # which never exists there, so a scan was never detected.
+    for frame in page.frames:
+        if "open.weixin.qq.com/connect/qrconnect" not in frame.url:
+            continue
+        try:
+            scanned = frame.locator("div.js_wx_after_scan, div.status_succ, div.web_qrcode_msg_success").first
+            if await scanned.count() and await scanned.is_visible():
+                return True
+        except Exception:
+            continue
     scanned_tips = [
         'div.qr-tip div:has-text("已扫码")',
         'div.qr-tip div:has-text("需在手机上进行确认")',
@@ -339,6 +414,20 @@ async def _refresh_tencent_qrcode(page: Page) -> None:
         await fallback_refresh.click()
         return
 
+    # Local patch 2026-11-07: expired QR in the qrconnect iframe offers
+    # "再次登录" (a.js_web_qrcode_reload); click that when the main page
+    # has no refresh area.
+    for frame in page.frames:
+        if "open.weixin.qq.com/connect/qrconnect" not in frame.url:
+            continue
+        try:
+            reload_link = frame.locator("a.js_web_qrcode_reload").first
+            if await reload_link.count() and await reload_link.is_visible():
+                await reload_link.click()
+                return
+        except Exception:
+            continue
+
     raise RuntimeError("未找到可点击的视频号二维码刷新区域")
 
 
@@ -352,7 +441,9 @@ async def _wait_for_tencent_login(
 ) -> dict:
     qrcode_path = Path(qrcode_info["image_path"]) if qrcode_info else None
     scanned_logged = False
-    for _ in range(max_checks):
+    for _check in range(max_checks):
+        if _check % 10 == 0:
+            tencent_logger.info(_msg("🔍", f"等待登录中({_check}/{max_checks})，当前页面: {page.url}，frames: {[f.url[:60] for f in page.frames]}"))
         if await _is_tencent_login_completed(page):
             tencent_logger.info(_msg("🥳", f"扫码成功，已经跳转到登录后页面: {page.url}"))
             return _build_login_result(True, "success", "视频号扫码登录成功", account_file, qrcode_info, page.url)
@@ -385,29 +476,47 @@ async def tencent_cookie_gen(
     account_file,
     qrcode_callback=None,
     poll_interval: int = 3,
-    max_checks: int = 100,
+    # Local patch 2026-11-08 (Check 5): wait window 100 -> 400 rounds (~20 min),
+    # matching the other account's local patch. Ticket lives 5-9 min but the
+    # scan+confirm flow can take longer; a 5-min cap kills slow completions.
+    max_checks: int = 400,
     headless: bool = LOCAL_CHROME_HEADLESS,
 ):
     account_file = _resolve_account_file(account_file)
     Path(account_file).parent.mkdir(parents=True, exist_ok=True)
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=headless))
+        # Optional explicit proxy via SAU_LOGIN_PROXY; bypass
+        # localhost.weixin.qq.com (the QR-connect iframe polls it to detect
+        # the scan; routing it through a proxy can break the handshake).
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(
+            headless=headless,
+            proxy=({"server": os.environ["SAU_LOGIN_PROXY"], "bypass": "localhost.weixin.qq.com"} if os.environ.get("SAU_LOGIN_PROXY") else None),
+        ))
         context = await browser.new_context()
         qrcode_path = None
         result = _build_login_result(False, "failed", "视频号登录失败", account_file)
         try:
             page = await context.new_page()
-            await page.goto(TENCENT_LOGIN_URL)
-            try:
-                qrcode_info = await _save_tencent_qrcode(page, account_file, qrcode_callback=qrcode_callback)
-                qrcode_path = Path(qrcode_info["image_path"])
-            except Exception as exc:
+            await page.goto(TENCENT_LOGIN_URL, wait_until="domcontentloaded", timeout=120000)
+            # QR iframe can load slowly; retry
+            # extraction instead of giving up after the first miss.
+            qrcode_info = None
+            qrcode_path = None
+            for _attempt in range(6):
+                try:
+                    qrcode_info = await _save_tencent_qrcode(page, account_file, qrcode_callback=qrcode_callback)
+                    qrcode_path = Path(qrcode_info["image_path"])
+                    break
+                except Exception as exc:
+                    tencent_logger.warning(
+                        _msg("⚠️", f"提取二维码图片失败({_attempt + 1}/6: {exc})，10秒后重试")
+                    )
+                    await asyncio.sleep(10)
+            if qrcode_info is None:
                 tencent_logger.warning(
-                    _msg("⚠️", f"提取二维码图片失败({exc})，请直接在弹出的浏览器窗口中扫码，登录流程不受影响")
+                    _msg("⚠️", "多次提取二维码图片失败，请直接在弹出的浏览器窗口中扫码，登录流程不受影响")
                 )
-                qrcode_info = None
-                qrcode_path = None
             tencent_logger.info(_msg("🧍", "请扫码，小人正在耐心等待登录完成"))
             result = await _wait_for_tencent_login(
                 page,
@@ -491,6 +600,12 @@ async def weixin_setup(
 
 
 class TencentBaseUploader(BaseVideoUploader):
+    # submit_publish 判定“发表成功”的 URL 片段：发表后页面必须离开创建页。
+    # 视频创建页是 /platform/post/create；图文创建页是 finderNewLifeCreate
+    #（TencentNote 覆盖）。注意：用 "/post/create" 判图文会恒真——
+    # finderNewLifeCreate 里没有 "/post/create" 子串，提交后 1 秒就误报成功。
+    _create_url_fragment = "/post/create"
+
     def __init__(
         self,
         publish_date: datetime | int,
@@ -569,8 +684,8 @@ class TencentBaseUploader(BaseVideoUploader):
 
         await page.click('input[placeholder="请选择时间"]')
         await page.keyboard.press("Control+KeyA")
-        await page.keyboard.type(publish_date.strftime("%H"))
-        await page.keyboard.press("Enter")  # 确认小时并关闭时间下拉
+        await page.keyboard.type(publish_date.strftime("%H:%M"))
+        await page.keyboard.press("Enter")  # 确认时间并关闭时间下拉
         await page.wait_for_timeout(500)
         # 收起时间选择浮层：直接点描述区可能被 weui-desktop-dialog 遮挡，做容错
         try:
@@ -807,6 +922,125 @@ class TencentBaseUploader(BaseVideoUploader):
         except Exception as exc:
             tencent_logger.warning(_msg("😵", f"设置视频标注「{label_text}」失败，跳过继续发布：{exc}"))
 
+    async def apply_declare_original(self, page: Page) -> None:
+        # 需求：每次视频号上传必须勾「声明原创」。
+        # 注意这与 apply_original_statement 选的「含AI生成内容」视频标注是两个不同字段，
+        # 两者都要：AI 标注如实声明，声明原创另外勾选。本方法只勾原创，不动 AI 标注。
+        # 2026-11-26 补丁（生产实测）：旧版只点一次「声明原创」文字就报成功，
+        # 读回前后都是 not-found，post_list 验出 isDeclared=0 —— 弹窗流程根本没走。
+        # 正确流程（已验证）：
+        #   勾外层复选框 -> 等「原创权益」弹窗 -> 勾「我已阅读并同意」->
+        #   点弹窗内「声明原创」-> 断言弹窗消失且复选框仍勾选。
+        # 预勾选本身不记声明：若已勾选，先取消再重勾，强制走一遍弹窗。
+        # 本方法永不抛错：声明失败不杀上传，靠提交后 post_list 复核 + 修改并重新发表兜底。
+        async def _find_cb():
+            for name in ("声明原创", "声明后，作品将展示原创标记"):
+                try:
+                    cb = page.get_by_role("checkbox", name=name)
+                    if await cb.count():
+                        return cb.first
+                except Exception:
+                    continue
+            try:
+                hint = page.get_by_text("声明后，作品将展示原创标记", exact=False).first
+                hb = await hint.bounding_box()
+                boxes = page.locator("input[type=checkbox]")
+                n = await boxes.count()
+                best, bestd = None, 1e9
+                for i in range(n):
+                    try:
+                        b = await boxes.nth(i).bounding_box()
+                    except Exception:
+                        continue
+                    if not b:
+                        continue
+                    d = abs(b["y"] - hb["y"]) + abs(b["x"] - hb["x"])
+                    if d < bestd:
+                        best, bestd = boxes.nth(i), d
+                return best
+            except Exception:
+                return None
+
+        async def _state(cb):
+            try:
+                if cb is None:
+                    return "not-found"
+                return await cb.is_checked()
+            except Exception as exc:
+                return f"err:{str(exc)[:80]}"
+
+        async def _one_attempt(cb):
+            # 已勾选则先取消再重勾，强制触发原创权益弹窗
+            if await _state(cb) is True:
+                tencent_logger.info(_msg("🧾", "「声明原创」已勾选：先取消再重勾，强制走弹窗流程"))
+                await cb.click(timeout=5000)
+                await page.wait_for_timeout(1200)
+            await cb.click(timeout=5000)
+            await page.wait_for_timeout(2000)
+            popup = page.get_by_text("原创权益", exact=False).first
+            popup_visible = await popup.count() and await popup.is_visible(timeout=5000)
+            if not popup_visible:
+                return await _state(cb)
+            agree = page.get_by_text("我已阅读并同意", exact=False).first
+            await agree.click(timeout=5000)
+            await page.wait_for_timeout(1200)
+            btns = page.locator("button:has-text(\"声明原创\")")
+            nb = await btns.count()
+            confirm = None
+            for i in range(nb):
+                b = btns.nth(i)
+                try:
+                    vis = await b.is_visible(timeout=1000)
+                    cls = await b.get_attribute("class") or ""
+                except Exception:
+                    vis, cls = False, ""
+                if vis and "disabled" not in cls:
+                    confirm = b
+                    break
+            if confirm is None:
+                tencent_logger.warning(_msg("😵", "原创权益弹窗已开，但未找到可点的「声明原创」确认按钮"))
+                return await _state(cb)
+            try:
+                await confirm.click(timeout=8000)
+            except Exception:
+                box = await confirm.bounding_box()
+                await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            await page.wait_for_timeout(2000)
+            return await _state(cb)
+
+        try:
+            entry = page.get_by_text("声明原创", exact=True).first
+            if not await entry.count():
+                tencent_logger.warning(_msg("😵", "当前页面未发现「声明原创」，未勾选原创声明"))
+                return
+            cb = await _find_cb()
+            if cb is None:
+                tencent_logger.warning(_msg("😵", "未找到「声明原创」复选框，未勾选原创声明"))
+                return
+            try:
+                await cb.scroll_into_view_if_needed(timeout=5000)
+            except Exception:
+                pass
+            before = await _state(cb)
+            after = await _one_attempt(cb)
+            if after is not True:
+                tencent_logger.warning(_msg("😵", f"声明原创首轮未落盘（前：{before}，后：{after}），重试一次"))
+                after = await _one_attempt(cb)
+            popup_gone = True
+            try:
+                pc = await page.get_by_text("原创权益", exact=False).count()
+                popup_gone = (pc == 0) or not await page.get_by_text("原创权益", exact=False).first.is_visible(timeout=2000)
+            except Exception:
+                popup_gone = True
+            if after is True and popup_gone:
+                tencent_logger.success(_msg("🥳", f"已勾选「声明原创」（弹窗流程完成，前：{before}，后：{after}，弹窗已关）"))
+            else:
+                tencent_logger.warning(
+                    _msg("😵", f"「声明原创」疑似未落盘（前：{before}，后：{after}，弹窗已关：{popup_gone}），提交后须用 post_list 复核 isDeclared")
+                )
+        except Exception as exc:
+            tencent_logger.warning(_msg("😵", f"勾选「声明原创」失败，需人工核对：{exc}"))
+
     async def wait_for_upload_complete(
         self, page: Page, timeout_seconds: int = 3600, max_retries: int = 3
     ) -> None:
@@ -897,6 +1131,15 @@ class TencentBaseUploader(BaseVideoUploader):
             await asyncio.sleep(1)
         else:
             tencent_logger.warning(_msg("😵", "60s 内未找到可见的发表/草稿按钮，尝试强制继续"))
+        # 按钮变灰 = 表单校验未通过（图文标题超 22 字时必现），点它不会有任何反应，
+        # 别进 20 次重试空转，直接报明原因。
+        try:
+            if await publish_btn.count() and await publish_btn.is_disabled():
+                raise RuntimeError("发表按钮不可用：表单校验未通过（图文常见原因：标题超过 22 字限制），请修正后重试")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         # 点发表/草稿
         for attempt in range(20):
             try:
@@ -910,24 +1153,34 @@ class TencentBaseUploader(BaseVideoUploader):
                     tencent_logger.success(_msg("🥳", "视频草稿保存成功"))
                 else:
                     # 发表成功后视频号可能跳 /platform（首页）、/post/list 或留在 create 页但按钮消失。
-                    # 综合判断：URL 离开 /post/create 或 发表按钮不再存在。
-                    for _ in range(10):
+                    # 综合判断：URL 离开创建页（self._create_url_fragment，视频 /post/create，
+                    # 图文 finderNewLifeCreate）或 发表按钮不再存在。
+                    # 图文发表后可能弹确认框，等待放宽到 30s，超时打印现场再报错，绝不误报成功。
+                    wait_rounds = 30 if self._create_url_fragment != "/post/create" else 10
+                    for _ in range(wait_rounds):
                         await asyncio.sleep(1)
                         cur = page.url
-                        if "/post/create" not in cur:
+                        if self._create_url_fragment not in cur:
                             tencent_logger.success(_msg("🥳", "视频发布成功"))
                             return
                         if not await publish_btn.count():
                             tencent_logger.success(_msg("🥳", "视频发布成功（按钮已消失）"))
                             return
-                    raise Exception("发表后 10s 页面未变化")
+                    try:
+                        dialogs = await page.locator("div.weui-desktop-dialog__wrp:visible").all_inner_texts()
+                    except Exception:
+                        dialogs = []
+                    tencent_logger.error(
+                        _msg("📸", f"发表后 {wait_rounds}s 页面未变化，URL={cur}，可见弹窗={dialogs}")
+                    )
+                    raise Exception(f"发表后 {wait_rounds}s 页面未变化")
                 return
             except Exception as exc:
                 current_url = page.url
                 if is_draft and ("post/list" in current_url or "draft" in current_url):
                     tencent_logger.success(_msg("🥳", "视频草稿保存成功"))
                     return
-                if (not is_draft) and "/post/create" not in current_url:
+                if (not is_draft) and self._create_url_fragment not in current_url:
                     tencent_logger.success(_msg("🥳", "视频发布成功"))
                     return
                 if attempt and attempt % 5 == 0:
@@ -1114,6 +1367,7 @@ class TencentVideo(TencentBaseUploader):
         try:
             page = await context.new_page()
             await self.open_upload_page(page)
+            # helper responses observed during page load carried no data.
             tencent_logger.info(_msg("🏃", f"小人开始搬运视频: {self.title}"))
 
             await self.upload_video_file(page, self.file_path)
@@ -1122,6 +1376,7 @@ class TencentVideo(TencentBaseUploader):
             # 上传完成、表单稳定后再选合集（否则上传中选的会被重置）
             await self.apply_collection(page)
             await self.apply_original_statement(page)
+            await self.apply_declare_original(page)
             await self.set_thumbnail(page)
 
             if self.publish_strategy == TENCENT_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
@@ -1133,6 +1388,12 @@ class TencentVideo(TencentBaseUploader):
             await context.storage_state(path=self.account_file)
             tencent_logger.success(_msg("🥳", "cookie 更新完毕"))
         finally:
+            if _watch_task is not None:
+                _watch_task.cancel()
+                try:
+                    await _watch_task
+                except Exception:
+                    pass
             await context.close()
             await browser.close()
 
@@ -1145,6 +1406,9 @@ class TencentVideo(TencentBaseUploader):
 
 
 class TencentNote(TencentBaseUploader):
+    # 图文创建页 URL 片段（见基类注释）：发表成功须离开 finderNewLifeCreate。
+    _create_url_fragment = "finderNewLifeCreate"
+
     def __init__(
         self,
         image_paths,
@@ -1157,6 +1421,7 @@ class TencentNote(TencentBaseUploader):
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
         is_draft: bool = False,
+        collection_name: str | None = None,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -1164,6 +1429,7 @@ class TencentNote(TencentBaseUploader):
             publish_strategy=publish_strategy,
             debug=debug,
             headless=headless,
+            collection_name=collection_name,
         )
         self.image_paths = image_paths
         self.note = note or ""
@@ -1175,6 +1441,11 @@ class TencentNote(TencentBaseUploader):
         await self.validate_base_args()
         if not self.title or not str(self.title).strip():
             raise ValueError("图文模式下，title 是必须的")
+        # 视频号图文标题输入框只收 22 字（实测：23 字填得进但表单报
+        # 「标题超过22字限制」、发表按钮变灰，提交会空转 30s×20 次）。
+        # 提前报错，不进浏览器。
+        if len(str(self.title)) > 22:
+            raise ValueError(f"视频号图文标题限 22 字，当前 {len(str(self.title))} 字：{self.title}")
         if not self.image_paths:
             raise ValueError("图文模式下，图片是必须的")
 
@@ -1186,23 +1457,192 @@ class TencentNote(TencentBaseUploader):
             normalized_image_paths.append(str(self.validate_image_file(image_path)))
         self.image_paths = normalized_image_paths
 
+    async def open_upload_page(self, page: Page) -> None:
+        """图文入口：先进首页（验活），再进图文管理列表，点「发表图文」做客户端跳转。
+
+        与视频流程同款教训：直接全页加载发表页会被跳回、表单不挂载，必须走站内
+        跳转。图文列表页可直接加载，点「发表图文」后进 finderNewLifeCreate，
+        表单才真正挂载（经慢网络加载很慢，见 _wait_for_note_form）。
+        """
+        await page.goto(TENCENT_HOME_URL, timeout=120000, wait_until="domcontentloaded")
+        try:
+            await page.wait_for_url("**/login.html**", timeout=8000)
+            raise RuntimeError("视频号 cookie 已失效（被跳转到登录页），请重新扫码登录后再发布")
+        except TimeoutError:
+            pass  # 8 秒内未跳转，正常
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+        if any("open.weixin.qq.com/connect/qrconnect" in fr.url for fr in page.frames):
+            raise RuntimeError("视频号 cookie 已失效（被跳转到登录页），请重新扫码登录后再发布")
+        try:
+            await page.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            pass
+        # 进图文列表必须走站内导航：直接全页 goto 列表页会被应用路由弹回首页
+        #（实测）。点左侧导航「图文」，与人工操作同款。
+        try:
+            await page.get_by_text("最近图文").first.wait_for(state="visible", timeout=30000)
+        except Exception:
+            pass
+        nav_result = await page.evaluate(
+            """(label) => {
+              const els = [...document.querySelectorAll('*')].filter(
+                e => e.children.length <= 2 && (e.innerText || '').trim() === label);
+              if (!els.length) return 'not-found';
+              let el = els[0];
+              for (let i = 0; i < 5 && el; i++) {
+                const tag = el.tagName;
+                if (tag === 'A' || tag === 'BUTTON' || el.getAttribute('role') === 'button' || tag === 'LI') {
+                  el.click();
+                  return 'clicked:' + tag;
+                }
+                el = el.parentElement;
+              }
+              els[0].click();
+              return 'clicked-leaf';
+            }""",
+            "图文",
+        )
+        tencent_logger.info(_msg("🧭", f"点左侧导航「图文」: {nav_result}"))
+        try:
+            await page.wait_for_url("**/platform/post/finderNewLifePostList", timeout=60000)
+        except Exception:
+            pass
+        if "finderNewLifePostList" not in page.url:
+            raise RuntimeError(f"点导航「图文」后未进入图文管理列表页，当前 URL={page.url}")
+        try:
+            await page.wait_for_load_state("networkidle", timeout=20000)
+        except Exception:
+            pass
+        await page.wait_for_timeout(3000)
+        # 「发表图文」按钮在图文列表页主 frame（空列表时居中大按钮）。
+        # 列表经慢网络挂载很慢：轮询找 120s，单次扫描会误报找不到。
+        clicked = False
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            for fr in page.frames:
+                try:
+                    btn = fr.get_by_role("button", name="发表图文")
+                    if await btn.count():
+                        await btn.first.click()
+                        clicked = True
+                        break
+                except Exception:
+                    continue
+            if clicked:
+                break
+            await asyncio.sleep(2)
+        if not clicked:
+            try:
+                shot = Path(BASE_DIR) / "debug_tencent_note_no_button.png"
+                await page.screenshot(path=str(shot), full_page=True)
+                tencent_logger.error(_msg("📸", f"未找到「发表图文」现场已截图 {shot}，当前 URL={page.url}"))
+            except Exception:
+                pass
+            raise RuntimeError("图文管理列表页未找到「发表图文」按钮")
+        try:
+            await page.wait_for_url("**/platform/post/finderNewLifeCreate", timeout=60000)
+        except Exception:
+            pass
+        await self._wait_for_note_form(page)
+
+    async def _wait_for_note_form(self, page: Page, timeout_seconds: int = 180) -> None:
+        """等图文发表表单挂载：标题输入框出现即算挂载（表单经慢网络加载很慢）。"""
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                if await page.locator('input[placeholder="填写标题, 22个字符内"]').count():
+                    return
+            except Exception:
+                pass
+            await asyncio.sleep(3)
+        raise RuntimeError(f"图文发表表单 {timeout_seconds}s 内未挂载（标题输入框未出现）")
+
     async def switch_to_note_mode(self, page: Page) -> None:
-        raise NotImplementedError("请在 TencentNote.switch_to_note_mode 中补充视频号切换到图文发布模式的逻辑")
+        # open_upload_page 已带到图文发表页；这里只校验表单确实挂载。
+        await self._wait_for_note_form(page)
+        tencent_logger.info(_msg("🧾", "已在图文发表页"))
 
     async def upload_note_images(self, page: Page) -> None:
-        raise NotImplementedError("请在 TencentNote.upload_note_images 中补充视频号图文图片上传逻辑")
+        """把图片塞进图文上传框（accept="image/*"，主 frame，无 shadow DOM 套娃）。
+
+        传完不等发表按钮可用不算完：沿用视频流程的判定——div.form-btns 里
+        「发表」按钮可见且可用。
+        """
+        file_input = page.locator('input[type="file"][accept="image/*"]').first
+        await file_input.wait_for(state="attached", timeout=30000)
+        is_multiple = await file_input.evaluate("el => !!el.multiple")
+        if is_multiple:
+            await file_input.set_input_files(self.image_paths)
+        else:
+            for image_path in self.image_paths:
+                await file_input.set_input_files(image_path)
+                await page.wait_for_timeout(1500)
+                file_input = page.locator('input[type="file"][accept="image/*"]').first
+        tencent_logger.info(_msg("🏃", f"已选 {len(self.image_paths)} 张图片，等上传完成"))
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            try:
+                # 与 submit_publish 同款判定：role=button 且 name 精确为「发表」
+                #（表单上还有「直接发表」，exact 匹配不会误认）。
+                publish_button = page.get_by_role("button", name="发表", exact=True).first
+                if await publish_button.count():
+                    button_class = await publish_button.get_attribute("class")
+                    if (
+                        not await publish_button.is_disabled()
+                        and (not button_class or "weui-desktop-btn_disabled" not in button_class)
+                    ):
+                        tencent_logger.success(_msg("🥳", f"图片上传完毕（{len(self.image_paths)} 张）"))
+                        return
+            except Exception:
+                pass
+            await asyncio.sleep(2)
+        try:
+            shot = Path(BASE_DIR) / "debug_tencent_note_upload_timeout.png"
+            await page.screenshot(path=str(shot), full_page=True)
+            tencent_logger.error(_msg("📸", f"图片上传超时现场已截图 {shot}"))
+        except Exception:
+            pass
+        raise RuntimeError("图片上传超过 300 秒仍未完成（「发表」按钮一直不可用）")
 
     async def fill_note_title_and_tags(self, page: Page) -> None:
-        raise NotImplementedError("请在 TencentNote.fill_note_title_and_tags 中补充视频号图文标题/话题填写逻辑")
+        # 图文标题是独立输入框（占位“填写标题, 22个字符内”）；超 22 字时浏览器
+        # 会截断，填完读回实际值记日志，不静默改标题。
+        title_input = page.locator('input[placeholder="填写标题, 22个字符内"]').first
+        await title_input.wait_for(state="visible", timeout=30000)
+        await title_input.fill(self.title)
+        actual = await title_input.input_value()
+        if actual != self.title:
+            tencent_logger.warning(
+                _msg("😵", f"图文标题被平台截断：{len(self.title)} 字 → {len(actual)} 字，实际为「{actual}」")
+            )
+        else:
+            tencent_logger.info(_msg("🏷️", f"图文标题已填：{actual}"))
 
     async def fill_note_body(self, page: Page) -> None:
-        return None
+        # 图文描述与视频共用 div.input-editor；先点编辑器，敲正文，再 #话题。
+        # 正文含换行：keyboard.type 会把 \n 当回车敲进编辑器（与视频流程同款）。
+        editor = page.locator("div.input-editor").first
+        await editor.click(timeout=10000)
+        if self.note:
+            await page.keyboard.type(self.note)
+        if self.tags:
+            await page.keyboard.press("Enter")
+            for tag in self.tags:
+                await page.keyboard.type("#" + tag)
+                await page.keyboard.press("Space")
+        tencent_logger.info(_msg("🏷️", f"图文描述已填 {len(self.note)} 字，话题 {len(self.tags)} 个"))
 
     async def prepare_note_for_publish(self, page: Page) -> None:
+        await self.wait_for_realtime_verification(page)
         await self.fill_note_title_and_tags(page)
         await self.fill_note_body(page)
         await self.apply_collection(page)
-        await self.apply_original_statement(page)
+        # 图片动态不支持原创声明：表单上没有「声明原创」/「视频标注」入口，
+        # 也不勾、不选，直接跳过（视频流程的 apply_original_statement 不适用）。
+        tencent_logger.info(_msg("🧾", "图片动态不支持原创声明，已跳过标注"))
 
     async def upload_note_content(self, page: Page) -> None:
         await self.switch_to_note_mode(page)
@@ -1214,7 +1654,12 @@ class TencentNote(TencentBaseUploader):
         await self.validate_upload_args()
         tencent_logger.info(_msg("🥳", "图文上传前检查通过"))
 
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless))
+        # Optional separate proxy for note uploads via SAU_NOTE_PROXY
+        # (image-upload hosts may need a different egress than login).
+        note_proxy = os.environ.get("SAU_NOTE_PROXY")
+        browser = await playwright.chromium.launch(
+            **_build_launch_kwargs(headless=self.headless, proxy={"server": note_proxy} if note_proxy else None)
+        )
         context = await browser.new_context(storage_state=self.account_file)
         context = await set_init_script(context)
 
