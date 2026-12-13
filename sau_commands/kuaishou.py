@@ -43,6 +43,7 @@ def register(platform_parsers):
     kuaishou_upload_video_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
     kuaishou_upload_video_parser.add_argument("--thumbnail", type=existing_file_path, help="Optional thumbnail path")
     kuaishou_upload_video_parser.add_argument("--collection", default=None, help="Optional collection name to add the work into (must already exist)")
+    kuaishou_upload_video_parser.add_argument("--product", default=None, help="Optional exact shop product name to attach as cart (must match the shop listing character for character)")
     add_runtime_flags(kuaishou_upload_video_parser)
 
     kuaishou_upload_note_parser = kuaishou_actions.add_parser("upload-note", help="Upload one note to Kuaishou")
@@ -52,6 +53,8 @@ def register(platform_parsers):
     kuaishou_upload_note_parser.add_argument("--note", default="", help="Optional note content")
     kuaishou_upload_note_parser.add_argument("--tags", default="", help="Comma-separated tags, such as tag1,tag2")
     kuaishou_upload_note_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
+    kuaishou_upload_note_parser.add_argument("--product", default=None, help="Optional exact shop product name to attach as cart (must match the shop listing character for character)")
+    kuaishou_upload_note_parser.add_argument("--bgm", action="append", default=None, help="Note BGM candidate, repeatable, tried in order: 'search term' or 'search term|full title|singer'. Default: built-in candidates. Use --bgm none to publish without BGM")
     add_runtime_flags(kuaishou_upload_note_parser)
 
 
@@ -68,6 +71,7 @@ class KuaishouVideoUploadRequest:
     debug: bool = True
     headless: bool = True
     collection_name: str | None = None
+    product_name: str | None = None
 
 
 @dataclass(slots=True)
@@ -81,6 +85,8 @@ class KuaishouNoteUploadRequest:
     publish_strategy: str = KUAISHOU_PUBLISH_STRATEGY_IMMEDIATE
     debug: bool = True
     headless: bool = True
+    product_name: str | None = None
+    bgm: list | None = None
 
 
 async def login_kuaishou_account(account_name: str, headless: bool = True) -> dict:
@@ -115,6 +121,7 @@ async def upload_kuaishou_video(request: KuaishouVideoUploadRequest) -> Path:
         debug=request.debug,
         headless=request.headless,
         collection_name=request.collection_name,
+        product_name=request.product_name,
     )
     await app.main()
     return account_file
@@ -138,6 +145,8 @@ async def upload_kuaishou_note(request: KuaishouNoteUploadRequest) -> Path:
         publish_strategy=request.publish_strategy,
         debug=request.debug,
         headless=request.headless,
+        product_name=request.product_name,
+        bgm=request.bgm,
     )
     await app.main()
     return account_file
@@ -172,6 +181,7 @@ async def run(args):
             debug=args.debug,
             headless=args.headless,
             collection_name=args.collection,
+            product_name=args.product,
         )
         await upload_kuaishou_video(request)
         print(f"Kuaishou video upload submitted: {request.video_file}")
@@ -188,6 +198,8 @@ async def run(args):
             publish_strategy=publish_strategy,
             debug=args.debug,
             headless=args.headless,
+            product_name=args.product,
+            bgm=args.bgm,
         )
         await upload_kuaishou_note(request)
         print(f"Kuaishou note upload submitted: {len(request.image_files)} images")
