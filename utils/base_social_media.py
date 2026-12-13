@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import List
 
@@ -19,6 +20,10 @@ def get_cli_action() -> List[str]:
 
 
 async def set_init_script(context):
+    # DY_NO_STEALTH=1 skips the stealth injection (Douyin upload: stealth
+    # breaks the file upload; proven by repeated "检测到上传失败").
+    if os.environ.get("DY_NO_STEALTH") == "1":
+        return context
     stealth_js_path = Path(BASE_DIR / "utils/stealth.min.js")
     await context.add_init_script(path=stealth_js_path)
     return context
